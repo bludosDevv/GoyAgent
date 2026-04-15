@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -67,6 +68,7 @@ fun SessionScreen(sessionId: Int, viewModel: AgentViewModel, onNavigateBack: () 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var previewProcess by remember { mutableStateOf<Process?>(null) }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
+    var initialFileToEdit by remember { mutableStateOf<File?>(null) }
     
     val tabs = listOf("Chat", "Diff", "Code")
 
@@ -154,8 +156,11 @@ fun SessionScreen(sessionId: Int, viewModel: AgentViewModel, onNavigateBack: () 
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
             when (selectedTabIndex) {
                 0 -> ChatInterface(messages, isThinking, liveAction, liveTimerMs, viewModel, sessionId)
-                1 -> DiffInterface(projectTitle)
-                2 -> InteractiveFileTree(projectTitle)
+                1 -> DiffInterface(projectTitle) { file ->
+                    initialFileToEdit = file
+                    selectedTabIndex = 2
+                }
+                2 -> InteractiveFileTree(projectTitle, initialFileToEdit).also { initialFileToEdit = null }
             }
         }
 
@@ -387,30 +392,51 @@ fun ThinkingBubble(liveAction: String?, timerMs: Long) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun InteractiveFileTree(projectTitle: String) {
+fun InteractiveFileTree(projectTitle: String, initialFileToEdit: File? = null) {
     val rootFolder = File(Environment.getExternalStorageDirectory(), "GoyAGENT/Projects/$projectTitle")
     var expandedFolders by remember { mutableStateOf(setOf(rootFolder.absolutePath)) }
-    var editingFile by remember { mutableStateOf<File?>(null) }
-    var editingContent by remember { mutableStateOf("") }
+    var editingFile by remember { mutableStateOf<File?>(initialFileToEdit) }
+    var editingContent by remember { mutableStateOf(initialFileToEdit?.readText() ?: "") }
+    var selectedFiles by remember { mutableStateOf(setOf<String>()) }
+
+    LaunchedEffect(initialFileToEdit) {
+        if (initialFileToEdit != null) {
+            editingFile = initialFileToEdit
+            editingContent = try { initialFileToEdit.readText() } catch (e: Exception) { "" }
+        }
+    }
 
     @Composable
     fun FileNode(file: File, depth: Int) {
         val isExpanded = expandedFolders.contains(file.absolutePath)
         val isDirectory = file.isDirectory
+        val isSelected = selectedFiles.contains(file.absolutePath)
+        var showMenu by remember { mutableStateOf(false) }
         
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { 
-                    if (isDirectory) {
-                        expandedFolders = if (isExpanded) expandedFolders - file.absolutePath else expandedFolders + file.absolutePath 
-                    } else {
-                        editingFile = file
-                        editingContent = file.readText()
+                .background(if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else Color.Transparent)
+                .combinedClickable(
+                    onClick = {
+                        if (isDirectory) {
+                            expandedFolders = if (isExpanded) expandedFolders - file.absolutePath else expandedFolders + file.absolutePath
+                        } else {
+                            editingFile = file
+                            editingContent = file.readText()
+                        }
+                    },
+                    onLongClick = {
+                        if (selectedFiles.contains(file.absolutePath)) {
+                            selectedFiles = selectedFiles - file.absolutePath
+                        } else {
+                            selectedFiles = selectedFiles + file.absolutePath
+                        }
+                        showMenu = true
                     }
-                }
+                )
                 .padding(start = (depth * 24).dp, top = 8.dp, bottom = 8.dp, end = 16.dp), 
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -422,6 +448,25 @@ fun InteractiveFileTree(projectTitle: String) {
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(file.name, color = if (isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground, fontWeight = if (isDirectory) FontWeight.Bold else FontWeight.Normal, style = MaterialTheme.typography.bodyMedium)
+
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false }
+            ) {
+                DropdownMenuItem(text = { Text("Rename") }, onClick = { showMenu = false })
+                DropdownMenuItem(text = { Text("Delete") }, onClick = { file.deleteRecursively(); showMenu = false })
+                DropdownMenuItem(text = { Text("Copy") }, onClick = { showMenu = false })
+                DropdownMenuItem(text = { Text("Move") }, onClick = { showMenu = false })
+                if (isDirectory) {
+                    DropdownMenuItem(text = { Text("Create File") }, onClick = { File(file, "new_file.txt").createNewFile(); showMenu = false })
+                    DropdownMenuItem(text = { Text("Create Folder") }, onClick = { File(file, "new_folder").mkdirs(); showMenu = false })
+                    DropdownMenuItem(text = { Text("Import") }, onClick = { showMenu = false })
+                } else {
+                    DropdownMenuItem(text = { Text("Change Format") }, onClick = { showMenu = false })
+                }
+                DropdownMenuItem(text = { Text("Export") }, onClick = { showMenu = false })
+                DropdownMenuItem(text = { Text("Hide") }, onClick = { showMenu = false })
+            }
         }
 
         if (isDirectory && isExpanded) {
@@ -469,11 +514,13 @@ fun InteractiveFileTree(projectTitle: String) {
 }
 
 @Composable
-fun DiffInterface(projectTitle: String) {
+fun DiffInterface(projectTitle: String, onNavigateToCode: (File) -> Unit) {
     val rootFolder = File(Environment.getExternalStorageDirectory(), "GoyAGENT/Projects/$projectTitle")
     val recentFiles = remember { 
         if (rootFolder.exists()) rootFolder.walkTopDown().filter { it.isFile }.sortedByDescending { it.lastModified() }.take(10).toList() else emptyList()
     }
+    var expandedFile by remember { mutableStateOf<File?>(null) }
+    var fileDiff by remember { mutableStateOf("") }
 
     LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         item { Text("RECENT MODIFICATIONS", fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 16.dp), letterSpacing = 2.sp) }
@@ -481,13 +528,47 @@ fun DiffInterface(projectTitle: String) {
             item { Text("No file changes detected yet.", color = Color.Gray) }
         }
         items(recentFiles) { file ->
-            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Refresh, null, tint = Color.Green)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(file.name, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("Path: /${file.parentFile?.name ?: "root"}", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .clickable {
+                        if (expandedFile == file) {
+                            expandedFile = null
+                        } else {
+                            expandedFile = file
+                            fileDiff = try {
+                                val process = ProcessBuilder("sh", "-c", "git diff ${file.absolutePath}")
+                                    .directory(rootFolder)
+                                    .start()
+                                process.inputStream.bufferedReader().readText()
+                            } catch (e: Exception) {
+                                "Failed to fetch diff: ${e.message}"
+                            }
+                        }
+                    },
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Refresh, null, tint = Color.Green)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(file.name, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { onNavigateToCode(file) })
+                            Text("Path: /${file.parentFile?.name ?: "root"}", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(visible = expandedFile == file) {
+                        Column(modifier = Modifier.padding(top = 8.dp).fillMaxWidth()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f))
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = fileDiff.ifBlank { "No tracked changes in git for this file." },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = if (fileDiff.isBlank()) Color.Gray else MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
